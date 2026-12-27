@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "stego-studio-python"
+version = "1.0.0"
+description = "Pure-Python steganography (Hide & Extract) and digital forensics web application + CLI."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+dependencies = []
+
+[project.optional-dependencies]
+jpeg = ["pillow>=10.0.0"]
+
+[project.scripts]
+stego-studio = "stego_studio.cli:main"

@@ -1,0 +1,4 @@
+# Zero required runtime dependencies: PNG, WAV, AES-256-CTR + HMAC-SHA256,
+# forensics, and the HTTP web app all run on the Python standard library.
+# Optional: install Pillow only if you want to convert JPEG/WebP/BMP carriers.
+pillow>=10.0.0
