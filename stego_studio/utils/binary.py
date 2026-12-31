@@ -4,9 +4,77 @@ from __future__ import annotations
 
 import base64
 import math
+import re
+import unicodedata
+import urllib.parse
 import zlib
 from collections import Counter
 from dataclasses import dataclass
+
+_WINDOWS_RESERVED_NAMES = frozenset(
+    {"CON", "PRN", "AUX", "NUL"}
+    | {f"COM{i}" for i in range(1, 10)}
+    | {f"LPT{i}" for i in range(1, 10)}
+)
+_UNSAFE_FILENAME_CHARS_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f\x7f]')
+
+
+def sanitize_filename(name: str, fallback: str = "extracted_file.bin", max_len: int = 200) -> str:
+    """Reduce an untrusted filename to a safe single-segment basename (no path traversal)."""
+    cleaned = "".join(ch for ch in (name or "") if ord(ch) >= 32 and ord(ch) != 127)
+    # Split on both POSIX and Windows separators regardless of host OS.
+    parts = [p for p in re.split(r"[\\/]+", cleaned) if p]
+    base = parts[-1] if parts else ""
+    base = re.sub(r"^[A-Za-z]:", "", base)
+    base = _UNSAFE_FILENAME_CHARS_RE.sub("_", base).strip().rstrip(".")
+
+    if base in ("", ".", ".."):
+        return fallback
+
+    if "." in base:
+        stem, ext = base.rsplit(".", 1)
+        dot_ext = "." + ext
+    else:
+        stem, dot_ext = base, ""
+
+    if not stem:
+        stem = "file"
+
+    if stem.upper() in _WINDOWS_RESERVED_NAMES:
+        stem = f"_{stem}"
+
+    if len(stem) + len(dot_ext) > max_len:
+        keep_stem = max(1, max_len - len(dot_ext))
+        stem = stem[:keep_stem]
+
+    result = f"{stem}{dot_ext}".rstrip(".")
+    return result or fallback
+
+
+def build_content_disposition(filename: str, inline: bool = False) -> str:
+    """Build an ASCII-safe RFC 6266 / RFC 5987 Content-Disposition header value."""
+    safe_name = sanitize_filename(filename, fallback="download.bin")
+    disp_type = "inline" if inline else "attachment"
+
+    # ASCII fallback strips/normalizes non-ASCII, quotes, backslashes, and semicolons.
+    normalized = unicodedata.normalize("NFKD", safe_name)
+    ascii_only = normalized.encode("ascii", "ignore").decode("ascii")
+    ascii_only = re.sub(r'["\\;\r\n]+', "_", ascii_only).strip().strip(".")
+
+    if "." in safe_name:
+        ext_norm = "." + safe_name.rsplit(".", 1)[1].encode("ascii", "ignore").decode("ascii")
+        ext_norm = re.sub(r'[^A-Za-z0-9._-]', "", ext_norm)
+    else:
+        ext_norm = ""
+
+    ascii_stem = ascii_only.rsplit(".", 1)[0] if "." in ascii_only else ascii_only
+    if not ascii_stem.strip("_"):
+        ascii_fallback = f"download{ext_norm or '.bin'}"
+    else:
+        ascii_fallback = ascii_only
+
+    utf8_quoted = urllib.parse.quote(safe_name, safe="")
+    return f'{disp_type}; filename="{ascii_fallback}"; filename*=UTF-8\'\'{utf8_quoted}'
 
 MAGIC_SIGNATURES: list[tuple[str, str, bytes]] = [
     ("PNG Image", "png", b"\x89PNG\r\n\x1a\n"),

@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import io
 import os
 import re
 import struct
 import tempfile
 import threading
 import unittest
+import urllib.error
+import urllib.parse
 import urllib.request
 import zlib
+from contextlib import redirect_stderr, redirect_stdout
 
 from stego_studio.cli import main as cli_main
 from stego_studio.crypto.aes_ctr_hmac import (
@@ -39,6 +43,7 @@ from stego_studio.stego.image_lsb import (
 )
 from stego_studio.stego.protocol import pack_payload, unpack_payload
 from stego_studio.stego.wav_lsb import decode_wav_stego_packet, encode_wav_lsb
+from stego_studio.utils.binary import build_content_disposition, sanitize_filename
 from stego_studio.web.multipart import parse_multipart
 from stego_studio.web.server import build_demo_ctf_png, create_server
 
@@ -174,6 +179,53 @@ class TestForensicsAndServer(unittest.TestCase):
         leads = auto_scan_image_lsb(px.rgb)
         self.assertTrue(any("CLUB-FLAG" in s.text for lead in leads for s in lead.top_strings))
 
+    def test_filename_sanitization_and_cli_traversal(self) -> None:
+        self.assertEqual(sanitize_filename("../../etc/passwd"), "passwd")
+        self.assertEqual(sanitize_filename(r"..\..\Windows\System32\evil.exe"), "evil.exe")
+        self.assertEqual(sanitize_filename(r"C:\secret\note.txt"), "note.txt")
+        self.assertEqual(sanitize_filename("CON.txt"), "_CON.txt")
+        self.assertEqual(sanitize_filename(".."), "extracted_file.bin")
+
+        # Ensure CLI extract writes embedded traversal filenames only inside current directory
+        sample = generate_sample_png(160, 100)
+        px = decode_image_bytes(sample)
+        pkt = pack_payload(
+            is_file=True,
+            file_bytes=b"safe-content",
+            file_name="../../outside_escape.txt",
+            passphrase="",
+        )
+        enc = encode_image_lsb(px.rgb, px.width, px.height, pkt, bits_per_channel=1)
+        stego_png = encode_png_rgb(px.width, px.height, enc.rgb)
+
+        with tempfile.TemporaryDirectory() as outer:
+            inner = os.path.join(outer, "work")
+            os.makedirs(inner)
+            stego_path = os.path.join(inner, "trap.png")
+            with open(stego_path, "wb") as f:
+                f.write(stego_png)
+
+            old_cwd = os.getcwd()
+            try:
+                os.chdir(inner)
+                with redirect_stdout(io.StringIO()):
+                    rc = cli_main(["extract", stego_path])
+                self.assertEqual(rc, 0)
+            finally:
+                os.chdir(old_cwd)
+
+            self.assertFalse(os.path.exists(os.path.join(outer, "outside_escape.txt")))
+            self.assertTrue(os.path.exists(os.path.join(inner, "outside_escape.txt")))
+
+    def test_content_disposition_unicode_and_quotes(self) -> None:
+        hdr = build_content_disposition('résumé "secret" 秘密.txt')
+        hdr.encode("latin-1")  # Must be strictly valid HTTP header encoding
+        self.assertIn("filename*=UTF-8''", hdr)
+        self.assertIn('attachment; filename="', hdr)
+        # Ensure quotes were neutralized inside the quoted fallback filename
+        fallback_segment = hdr.split('filename="', 1)[1].split('";', 1)[0]
+        self.assertNotIn('"', fallback_segment)
+
     def test_multipart_and_http_server_e2e(self) -> None:
         sample_png = generate_sample_png(180, 120)
         ctype, body = _build_multipart_body(
@@ -203,27 +255,75 @@ class TestForensicsAndServer(unittest.TestCase):
             with urllib.request.urlopen(req) as r:
                 html_out = r.read().decode("utf-8")
                 self.assertIn("Quality (PSNR)", html_out)
-                m = re.search(r'/download/([A-Za-z0-9_-]+)', html_out)
-                self.assertIsNotNone(m)
-                token = m.group(1)  # type: ignore[union-attr]
+                # Side-by-side & file-size comparison checks
+                self.assertIn("Original Size", html_out)
+                self.assertIn("Stego Size", html_out)
+                self.assertIn("Size Delta", html_out)
+                self.assertIn("Original Carrier", html_out)
+                self.assertIn("Stego Output", html_out)
+                # Test in Extract uses POST form, never passphrase in URL
+                self.assertIn('<form class="inline-form" action="/api/extract" method="post"', html_out)
+                self.assertNotIn("?pass=", html_out)
+
+                m_dl = re.search(r'<a class="btn btn-emerald" href="/download/([A-Za-z0-9_-]+)"', html_out)
+                self.assertIsNotNone(m_dl)
+                token = m_dl.group(1)  # type: ignore[union-attr]
+
+                m_orig = re.search(r'src="/download/([A-Za-z0-9_-]+)\?inline=1" alt="Original Carrier Preview"', html_out)
+                self.assertIsNotNone(m_orig)
+                orig_token = m_orig.group(1)  # type: ignore[union-attr]
+                self.assertNotEqual(orig_token, token)
+
+            with urllib.request.urlopen(f"{base}/download/{orig_token}?inline=1") as r:
+                self.assertTrue(r.read().startswith(PNG_SIGNATURE))
 
             with urllib.request.urlopen(f"{base}/download/{token}") as r:
                 stego_png = r.read()
                 self.assertTrue(stego_png.startswith(PNG_SIGNATURE))
 
-            ext_ctype, ext_body = _build_multipart_body(
-                {"passphrase": "web-pw"},
-                {"media": ("stego.png", "image/png", stego_png)},
-            )
-            ext_req = urllib.request.Request(
+            # Verify POST form submission (urlencoded) works for Test in Extract
+            form_data = urllib.parse.urlencode({"cached_token": token, "passphrase": "web-pw"}).encode("utf-8")
+            post_req = urllib.request.Request(
                 base + "/api/extract",
-                data=ext_body,
-                headers={"Content-Type": ext_ctype},
+                data=form_data,
+                headers={"Content-Type": "application/x-www-form-urlencoded"},
                 method="POST",
             )
-            with urllib.request.urlopen(ext_req) as r:
-                ext_html = r.read().decode("utf-8")
-                self.assertIn("HTTP E2E Secret!", ext_html)
+            with urllib.request.urlopen(post_req) as r:
+                self.assertIn("HTTP E2E Secret!", r.read().decode("utf-8"))
+
+            # Verify download with non-English Unicode + quoted filename works via HTTP
+            u_ctype, u_body = _build_multipart_body(
+                {"passphrase": ""},
+                {
+                    "carrier": ("cover.png", "image/png", sample_png),
+                    "secret_file": ('秘密 "note" résumé.txt', "text/plain", b"unicode filename payload"),
+                },
+            )
+            with urllib.request.urlopen(
+                urllib.request.Request(base + "/api/hide", data=u_body, headers={"Content-Type": u_ctype}, method="POST")
+            ) as r:
+                u_hide_html = r.read().decode("utf-8")
+                m_u = re.search(r'<a class="btn btn-emerald" href="/download/([A-Za-z0-9_-]+)"', u_hide_html)
+                self.assertIsNotNone(m_u)
+                u_stego_tok = m_u.group(1)  # type: ignore[union-attr]
+            with urllib.request.urlopen(f"{base}/download/{u_stego_tok}") as r:
+                u_stego_png = r.read()
+            ex_ctype, ex_body = _build_multipart_body(
+                {"passphrase": ""},
+                {"media": ("u.png", "image/png", u_stego_png)},
+            )
+            with urllib.request.urlopen(
+                urllib.request.Request(base + "/api/extract", data=ex_body, headers={"Content-Type": ex_ctype}, method="POST")
+            ) as r:
+                ex_html = r.read().decode("utf-8")
+                m_f = re.search(r'<a class="btn btn-emerald" href="/download/([A-Za-z0-9_-]+)"', ex_html)
+                self.assertIsNotNone(m_f)
+                extracted_tok = m_f.group(1)  # type: ignore[union-attr]
+            with urllib.request.urlopen(f"{base}/download/{extracted_tok}") as r:
+                self.assertEqual(r.read(), b"unicode filename payload")
+                cd_hdr = r.headers.get("Content-Disposition", "")
+                self.assertIn("filename*=UTF-8''", cd_hdr)
 
             with urllib.request.urlopen(base + "/demo-forensics") as r:
                 foren_html = r.read().decode("utf-8")
@@ -233,11 +333,25 @@ class TestForensicsAndServer(unittest.TestCase):
 
             with urllib.request.urlopen(f"{base}/forensics-img/{ftok}?mode=noise&bit=0") as r:
                 self.assertTrue(r.read().startswith(PNG_SIGNATURE))
+
+            # Bad bit / mode URL parameters must return clean 400 without crashing
+            for bad_query in ("mode=rgb&bit=abc", "mode=rgb&bit=99", "mode=rgb&bit=-1", "mode=bad&bit=0"):
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    urllib.request.urlopen(f"{base}/forensics-img/{ftok}?{bad_query}")
+                self.assertEqual(ctx.exception.code, 400)
+                ctx.exception.close()
+
+                with self.assertRaises(urllib.error.HTTPError) as ctx_page:
+                    urllib.request.urlopen(f"{base}/forensics-cached/{ftok}?{bad_query}")
+                self.assertEqual(ctx_page.exception.code, 400)
+                err_html = ctx_page.exception.read().decode("utf-8")
+                self.assertIn("banner err", err_html)
+                ctx_page.exception.close()
         finally:
             server.shutdown()
             server.server_close()
 
-    def test_cli_hide_extract_forensics(self) -> None:
+    def test_cli_hide_extract_forensics_and_wrong_passphrase(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             carrier = os.path.join(tmp, "carrier.png")
             stego = os.path.join(tmp, "stego.png")
@@ -248,6 +362,14 @@ class TestForensicsAndServer(unittest.TestCase):
                 0,
             )
             self.assertEqual(cli_main(["extract", stego, "-p", "pw123"]), 0)
+            err_buf = io.StringIO()
+            with redirect_stderr(err_buf):
+                rc = cli_main(["extract", stego, "-p", "wrong-pw"])
+            self.assertEqual(rc, 1)
+            err_txt = err_buf.getvalue()
+            self.assertIn("Error:", err_txt)
+            self.assertNotIn("Traceback", err_txt)
+
             self.assertEqual(cli_main(["forensics", stego, "--bitplane-out", bp]), 0)
             self.assertTrue(os.path.exists(bp))
 

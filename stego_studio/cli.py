@@ -20,7 +20,7 @@ from stego_studio.stego.image_lsb import (
 )
 from stego_studio.stego.protocol import pack_payload, unpack_payload
 from stego_studio.stego.wav_lsb import decode_wav_stego_packet, encode_wav_lsb
-from stego_studio.utils.binary import format_bytes
+from stego_studio.utils.binary import format_bytes, sanitize_filename
 from stego_studio.web.server import run_server
 
 
@@ -89,7 +89,15 @@ def _cmd_extract(args: argparse.Namespace) -> int:
             return 0
 
     if unpacked.kind == "file":
-        out_path = args.output or unpacked.file_name
+        if args.output:
+            out_path = args.output
+        else:
+            safe_name = sanitize_filename(unpacked.file_name)
+            cwd = os.path.abspath(os.getcwd())
+            candidate = os.path.abspath(os.path.join(cwd, safe_name))
+            if os.path.dirname(candidate) != cwd:
+                raise ValueError("Unsafe embedded filename rejected.")
+            out_path = safe_name
         with open(out_path, "wb") as f:
             f.write(unpacked.data_bytes)
         print(f"Extracted file ({format_bytes(len(unpacked.data_bytes))}) -> {out_path}")
@@ -179,22 +187,26 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    if args.command is None or args.command == "serve":
-        host = getattr(args, "host", "127.0.0.1")
-        port = getattr(args, "port", 8000)
-        no_browser = getattr(args, "no_browser", False)
-        run_server(host=host, port=port, open_browser=not no_browser)
-        return 0
-    if args.command == "hide":
-        return _cmd_hide(args)
-    if args.command == "extract":
-        return _cmd_extract(args)
-    if args.command == "forensics":
-        return _cmd_forensics(args)
-    if args.command == "demo-sample":
-        return _cmd_demo_sample(args)
-    parser.print_help()
-    return 1
+    try:
+        if args.command is None or args.command == "serve":
+            host = getattr(args, "host", "127.0.0.1")
+            port = getattr(args, "port", 8000)
+            no_browser = getattr(args, "no_browser", False)
+            run_server(host=host, port=port, open_browser=not no_browser)
+            return 0
+        if args.command == "hide":
+            return _cmd_hide(args)
+        if args.command == "extract":
+            return _cmd_extract(args)
+        if args.command == "forensics":
+            return _cmd_forensics(args)
+        if args.command == "demo-sample":
+            return _cmd_demo_sample(args)
+        parser.print_help()
+        return 1
+    except (ValueError, FileNotFoundError, IsADirectoryError, PermissionError, OSError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":

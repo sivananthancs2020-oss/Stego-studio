@@ -37,7 +37,8 @@ from stego_studio.stego.wav_lsb import (
     encode_wav_lsb,
     extract_wav_raw_lsb_strings,
 )
-from stego_studio.web.multipart import parse_multipart
+from stego_studio.utils.binary import build_content_disposition, sanitize_filename
+from stego_studio.web.multipart import parse_multipart, parse_urlencoded
 from stego_studio.web.templates import (
     render_extract_tab,
     render_forensics_tab,
@@ -45,6 +46,41 @@ from stego_studio.web.templates import (
     render_hide_tab,
     render_page,
 )
+
+
+VALID_FORENSICS_MODES = ("rgb", "r", "g", "b", "noise")
+
+_MEDIA_MIMES = {
+    "PNG": "image/png",
+    "JPEG": "image/jpeg",
+    "WEBP": "image/webp",
+    "GIF": "image/gif",
+    "BMP": "image/bmp",
+    "WAV": "audio/wav",
+}
+
+
+def _parse_forensics_params(qs: dict[str, list[str]]) -> tuple[str, int, str | None]:
+    raw_mode = (qs.get("mode", ["rgb"])[0] or "rgb").strip().lower()
+    raw_bit = (qs.get("bit", ["0"])[0] or "0").strip()
+    errors: list[str] = []
+
+    if raw_mode not in VALID_FORENSICS_MODES:
+        errors.append(f"Unsupported mode '{raw_mode}'.")
+        safe_mode = "rgb"
+    else:
+        safe_mode = raw_mode
+
+    try:
+        bit_val = int(raw_bit)
+        if not 0 <= bit_val <= 7:
+            raise ValueError("out of range")
+        safe_bit = bit_val
+    except ValueError:
+        errors.append(f"Invalid bit plane '{raw_bit}' (expected integer 0-7).")
+        safe_bit = 0
+
+    return safe_mode, safe_bit, (" ".join(errors) if errors else None)
 
 
 @dataclass
@@ -279,7 +315,7 @@ def make_handler(store: ArtifactStore):
                     self._send(HTTPStatus.NOT_FOUND, "text/plain", b"Expired or unknown download token.")
                     return
                 inline = qs.get("inline", ["0"])[0] == "1"
-                disp = "inline" if inline else f'attachment; filename="{item.filename}"'
+                disp = build_content_disposition(item.filename, inline=inline)
                 self._send(
                     HTTPStatus.OK,
                     item.mime_type,
@@ -298,7 +334,7 @@ def make_handler(store: ArtifactStore):
                     HTTPStatus.OK,
                     "application/octet-stream",
                     item.report.trailing_bytes,
-                    {"Content-Disposition": 'attachment; filename="trailing_payload.bin"'},
+                    {"Content-Disposition": build_content_disposition("trailing_payload.bin")},
                 )
                 return
 
@@ -308,8 +344,7 @@ def make_handler(store: ArtifactStore):
                 if item is None:
                     self._send(HTTPStatus.OK, "text/html; charset=utf-8", render_page("extract", render_extract_tab(error="Cached file expired; upload it directly.")))
                     return
-                pass_hint = qs.get("pass", [""])[0]
-                html_bytes = _run_extract_pipeline(store, item.data, item.filename, pass_hint)
+                html_bytes = _run_extract_pipeline(store, item.data, item.filename, "")
                 self._send(HTTPStatus.OK, "text/html; charset=utf-8", html_bytes)
                 return
 
@@ -319,17 +354,19 @@ def make_handler(store: ArtifactStore):
                 if item is None:
                     self._send(HTTPStatus.OK, "text/html; charset=utf-8", render_page("forensics", render_forensics_tab(error="Cached file expired; upload it directly.")))
                     return
-                mode = qs.get("mode", ["rgb"])[0]
-                bit = int(qs.get("bit", ["0"])[0] or "0")
+                mode, bit, param_err = _parse_forensics_params(qs)
                 if item.report is None:
                     token, report = _make_forensics_artifact(store, item.data, item.filename)
                 else:
                     report = item.report
                 html_bytes = render_page(
                     "forensics",
-                    render_forensics_tab(report=report, token=token, mode=mode, bit_index=bit),
+                    render_forensics_tab(
+                        error=param_err or "", report=report, token=token, mode=mode, bit_index=bit
+                    ),
                 )
-                self._send(HTTPStatus.OK, "text/html; charset=utf-8", html_bytes)
+                status = HTTPStatus.BAD_REQUEST if param_err else HTTPStatus.OK
+                self._send(status, "text/html; charset=utf-8", html_bytes)
                 return
 
             if path.startswith("/forensics-img/"):
@@ -338,8 +375,10 @@ def make_handler(store: ArtifactStore):
                 if item is None or item.rgb is None:
                     self._send(HTTPStatus.NOT_FOUND, "text/plain", b"Image not found.")
                     return
-                mode = qs.get("mode", ["rgb"])[0]
-                bit = int(qs.get("bit", ["0"])[0] or "0")
+                mode, bit, param_err = _parse_forensics_params(qs)
+                if param_err:
+                    self._send(HTTPStatus.BAD_REQUEST, "text/plain; charset=utf-8", param_err.encode("utf-8"))
+                    return
                 png_bytes = (
                     render_noise_map_png(item.rgb, item.width, item.height)
                     if mode == "noise"
@@ -353,7 +392,10 @@ def make_handler(store: ArtifactStore):
         def do_POST(self) -> None:
             parsed = urllib.parse.urlparse(self.path)
             path = parsed.path
-            content_len = int(self.headers.get("Content-Length", "0"))
+            try:
+                content_len = int(self.headers.get("Content-Length", "0"))
+            except ValueError:
+                content_len = 0
             if content_len <= 0 or content_len > 64 * 1024 * 1024:
                 self._send(HTTPStatus.BAD_REQUEST, "text/plain", b"Invalid or oversized request body (max 64 MB).")
                 return
@@ -361,7 +403,10 @@ def make_handler(store: ArtifactStore):
             ctype = self.headers.get("Content-Type", "")
 
             try:
-                form = parse_multipart(ctype, body)
+                if ctype.lower().startswith("application/x-www-form-urlencoded"):
+                    form = parse_urlencoded(body)
+                else:
+                    form = parse_multipart(ctype, body)
                 if path == "/api/hide":
                     self._handle_hide(form)
                 elif path == "/api/extract":
@@ -384,7 +429,7 @@ def make_handler(store: ArtifactStore):
             carrier_part = form.get_file("carrier")
             if carrier_part is not None:
                 carrier_bytes = carrier_part.data
-                carrier_name = carrier_part.filename or "carrier"
+                carrier_name = sanitize_filename(carrier_part.filename or "carrier", fallback="carrier")
             else:
                 demo_kind = form.get_text("demo_carrier", "png")
                 if demo_kind == "wav":
@@ -406,22 +451,37 @@ def make_handler(store: ArtifactStore):
                 is_file=secret_file is not None,
                 text=secret_text,
                 file_bytes=secret_file.data if secret_file else b"",
-                file_name=(secret_file.filename or "secret.bin") if secret_file else "",
+                file_name=sanitize_filename(secret_file.filename or "secret.bin") if secret_file else "",
                 mime_type=secret_file.content_type if secret_file else "text/plain",
                 passphrase=passphrase,
             )
 
             base_name = carrier_name.rsplit(".", 1)[0]
             fmt = detect_file_type(carrier_bytes)
+            orig_mime = _MEDIA_MIMES.get(fmt, "application/octet-stream")
+            orig_size = len(carrier_bytes)
+            orig_token = store.put(
+                CachedArtifact(filename=carrier_name, mime_type=orig_mime, data=carrier_bytes)
+            )
 
             if fmt == "WAV":
                 enc = encode_wav_lsb(carrier_bytes, packet, bits_per_sample=density)
                 out_name = f"{base_name}_stego.wav"
+                stego_size = len(enc.wav_bytes)
+                size_delta = stego_size - orig_size
+                size_delta_pct = (size_delta / orig_size * 100.0) if orig_size else 0.0
                 token = store.put(
                     CachedArtifact(filename=out_name, mime_type="audio/wav", data=enc.wav_bytes)
                 )
                 result = {
                     "media_type": "wav",
+                    "orig_token": orig_token,
+                    "orig_format": fmt,
+                    "orig_size": orig_size,
+                    "stego_format": "WAV",
+                    "stego_size": stego_size,
+                    "size_delta": size_delta,
+                    "size_delta_pct": size_delta_pct,
                     "token": token,
                     "filename": out_name,
                     "packet_bytes": len(packet),
@@ -437,6 +497,9 @@ def make_handler(store: ArtifactStore):
                 enc = encode_image_lsb(px.rgb, px.width, px.height, packet, bits_per_channel=density)
                 out_png = encode_png_rgb(px.width, px.height, enc.rgb)
                 out_name = f"{base_name}_stego.png"
+                stego_size = len(out_png)
+                size_delta = stego_size - orig_size
+                size_delta_pct = (size_delta / orig_size * 100.0) if orig_size else 0.0
                 token = store.put(
                     CachedArtifact(
                         filename=out_name,
@@ -449,6 +512,13 @@ def make_handler(store: ArtifactStore):
                 )
                 result = {
                     "media_type": "png",
+                    "orig_token": orig_token,
+                    "orig_format": px.source_format,
+                    "orig_size": orig_size,
+                    "stego_format": "PNG",
+                    "stego_size": stego_size,
+                    "size_delta": size_delta,
+                    "size_delta_pct": size_delta_pct,
                     "token": token,
                     "filename": out_name,
                     "packet_bytes": len(packet),
@@ -468,7 +538,13 @@ def make_handler(store: ArtifactStore):
             passphrase = form.get_text("passphrase", "")
             run_manual = form.get_text("run_manual", "") == "1"
             ch_order = form.get_text("channel_order", "RGB")
-            bit_plane = int(form.get_text("bit_plane", "0") or "0")
+            raw_bp = (form.get_text("bit_plane", "0") or "0").strip()
+            try:
+                bit_plane = int(raw_bp)
+            except ValueError as exc:
+                raise ValueError(f"Invalid bit plane '{raw_bp}'.") from exc
+            if not 0 <= bit_plane <= 7:
+                raise ValueError("Bit plane must be between 0 and 7.")
             bit_order = form.get_text("bit_order", "msb")
 
             if media is not None:

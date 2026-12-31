@@ -120,6 +120,12 @@ th, td { text-align: left; padding: 7px 10px; border-bottom: 1px solid #1e2a42; 
 th { color: var(--muted); }
 .finding { border: 1px solid var(--border); background: var(--input); border-radius: 9px; padding: 11px 13px; margin-bottom: 10px; }
 .fhead { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 6px; font-weight: 600; font-size: 0.88rem; }
+.inline-form { display: inline-flex; margin: 0; }
+.inline-form .btn { width: 100%; }
+.compare-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; margin-top: 12px; }
+@media (max-width: 700px) { .compare-grid { grid-template-columns: 1fr; } }
+.compare-card { background: var(--input); border: 1px solid var(--border); border-radius: 10px; padding: 10px; }
+.compare-head { display: flex; justify-content: space-between; align-items: center; gap: 6px; font-size: 0.8rem; font-weight: 600; margin-bottom: 8px; }
 .mt { margin-top: 14px; }
 """
 
@@ -177,23 +183,59 @@ def render_hide_tab(
 
     if result:
         is_wav = result["media_type"] == "wav"
-        preview_block = (
+        orig_preview = (
+            f'<audio controls style="width:100%;" src="/download/{_esc(result["orig_token"])}?inline=1"></audio>'
+            if is_wav
+            else f'<img src="/download/{_esc(result["orig_token"])}?inline=1" alt="Original Carrier Preview" />'
+        )
+        stego_preview = (
             f'<audio controls style="width:100%;" src="/download/{_esc(result["token"])}?inline=1"></audio>'
             if is_wav
             else f'<img src="/download/{_esc(result["token"])}?inline=1" alt="Stego Output Preview" />'
         )
+        delta_b = result["size_delta"]
+        delta_sign = "+" if delta_b > 0 else ""
+        delta_str = f"{delta_sign}{format_bytes(abs(delta_b))}" if delta_b >= 0 else f"-{format_bytes(abs(delta_b))}"
+        delta_pct = f"{delta_sign}{result['size_delta_pct']:.2f}%"
+        format_note = (
+            f'<p class="desc" style="margin:8px 0 0;font-size:0.8rem;">Converted {_esc(result["orig_format"])} input to lossless {_esc(result["stego_format"])} so pixel LSBs remain exact.</p>'
+            if result["orig_format"] != result["stego_format"]
+            else ""
+        )
         result_html = f"""
         <div class="banner ok">{_esc(result["message"])}</div>
         <div class="stats">
+          <div class="tile"><div class="tile-k">Original Size</div><div class="tile-v">{_esc(format_bytes(result["orig_size"]))}</div></div>
+          <div class="tile"><div class="tile-k">Stego Size</div><div class="tile-v">{_esc(format_bytes(result["stego_size"]))}</div></div>
+          <div class="tile"><div class="tile-k">Size Delta</div><div class="tile-v">{_esc(delta_str)} ({_esc(delta_pct)})</div></div>
           <div class="tile"><div class="tile-k">Packet Size</div><div class="tile-v">{_esc(format_bytes(result["packet_bytes"]))}</div></div>
           <div class="tile"><div class="tile-k">{_esc(result["quality_label"])}</div><div class="tile-v">{_esc(result["quality_value"])}</div></div>
           <div class="tile"><div class="tile-k">Capacity Used</div><div class="tile-v">{result["utilization_pct"]:.2f}%</div></div>
-          <div class="tile"><div class="tile-k">Max Capacity</div><div class="tile-v">{_esc(format_bytes(result["capacity_bytes"]))}</div></div>
         </div>
-        <div class="preview">{preview_block}</div>
+        {format_note}
+        <div class="compare-grid">
+          <div class="compare-card">
+            <div class="compare-head">
+              <span>Original Carrier</span>
+              <span class="badge">{_esc(result["orig_format"])} &middot; {_esc(format_bytes(result["orig_size"]))}</span>
+            </div>
+            <div class="preview">{orig_preview}</div>
+          </div>
+          <div class="compare-card">
+            <div class="compare-head">
+              <span>Stego Output</span>
+              <span class="badge ok">{_esc(result["stego_format"])} &middot; {_esc(format_bytes(result["stego_size"]))}</span>
+            </div>
+            <div class="preview">{stego_preview}</div>
+          </div>
+        </div>
         <div class="row mt">
           <a class="btn btn-emerald" href="/download/{_esc(result["token"])}">Download {_esc(result["filename"])}</a>
-          <a class="btn" href="/extract-cached/{_esc(result["token"])}?pass={_esc(result.get("pass_hint", ""))}">Test in Extract</a>
+          <form class="inline-form" action="/api/extract" method="post" enctype="multipart/form-data">
+            <input type="hidden" name="cached_token" value="{_esc(result["token"])}" />
+            <input type="hidden" name="passphrase" value="{_esc(result.get("pass_hint", ""))}" />
+            <button class="btn" type="submit">Test in Extract</button>
+          </form>
           <a class="btn" href="/forensics-cached/{_esc(result["token"])}">Open in Forensics Lab</a>
         </div>
         """

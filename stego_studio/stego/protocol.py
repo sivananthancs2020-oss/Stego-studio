@@ -22,7 +22,7 @@ import struct
 from dataclasses import dataclass
 
 from stego_studio.crypto.aes_ctr_hmac import decrypt_bytes, encrypt_bytes
-from stego_studio.utils.binary import crc32_u32
+from stego_studio.utils.binary import crc32_u32, sanitize_filename
 
 MAGIC = b"STGO"
 VERSION = 2
@@ -96,7 +96,7 @@ def _parse_inner(inner: bytes, is_file: bool) -> tuple[str, str, str, bytes]:
 
     if is_file:
         return (
-            file_name or "extracted_file.bin",
+            sanitize_filename(file_name, fallback="extracted_file.bin"),
             mime_type or "application/octet-stream",
             "",
             data_bytes,

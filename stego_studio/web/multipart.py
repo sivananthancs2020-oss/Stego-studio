@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import urllib.parse
 from dataclasses import dataclass
 
 _BOUNDARY_RE = re.compile(r'boundary=(?:"([^"]+)"|([^;\s]+))', re.IGNORECASE)
@@ -100,3 +101,20 @@ def parse_multipart(content_type: str, body: bytes) -> MultipartForm:
         )
 
     return MultipartForm(parsed)
+
+
+def parse_urlencoded(body: bytes) -> MultipartForm:
+    """Parse HTTP `application/x-www-form-urlencoded` body into a MultipartForm."""
+    qs = urllib.parse.parse_qs(body.decode("utf-8", errors="replace"), keep_blank_values=True)
+    parts: list[FormPart] = []
+    for name, values in qs.items():
+        for val in values:
+            parts.append(
+                FormPart(
+                    name=name,
+                    filename=None,
+                    content_type="text/plain; charset=utf-8",
+                    data=val.encode("utf-8"),
+                )
+            )
+    return MultipartForm(parts)
